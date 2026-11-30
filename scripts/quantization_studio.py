@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 INFERENCE = {"lfm2", "lfm2_moe", "bailing_hybrid", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "gemma4"}
+QWEN35 = {"qwen3_5", "qwen3_5_moe"}
 CONVERSION = {
     "lfm2": "quantize_lfm26",
     "lfm2_moe": "quantize_lfm25_moe",
@@ -154,8 +155,28 @@ def settings(value: dict) -> dict:
     }
 
 
+def tied_head(config: dict) -> bool:
+    """Whether the output head reuses the token embedding, read as the engine reads it.
+
+    Qwen3.5-family configs may keep `tie_word_embeddings` in `text_config` or
+    only at the top level; the `text_config` value wins and a missing key means
+    untied, as in `native/src/qwen35_config.rs`. Other families keep the
+    top-level key (or LFM's older `tie_embedding`).
+    """
+    text = config.get("text_config")
+    if (
+        config.get("model_type") in QWEN35
+        and isinstance(text, dict)
+        and text.get("tie_word_embeddings") is not None
+    ):
+        return bool(text["tie_word_embeddings"])
+    tied = config.get("tie_word_embeddings")
+    return bool(config.get("tie_embedding", False) if tied is None else tied)
+
+
 def compatibility(config: dict, size: int, *, already_quantized: bool = False) -> dict:
     kind = config.get("model_type", "unknown")
+    tied = tied_head(config)
     convertible = kind in CONVERSION and not already_quantized
     reason = (
         "EXL3 conversion adapter available"
@@ -164,9 +185,7 @@ def compatibility(config: dict, size: int, *, already_quantized: bool = False) -
     )
     if already_quantized:
         reason = "Source is already quantized; choose original BF16/FP16 Safetensors weights"
-    if kind in {"lfm2", "lfm2_moe"} and not config.get(
-        "tie_word_embeddings", config.get("tie_embedding", False)
-    ):
+    if kind in {"lfm2", "lfm2_moe"} and not tied:
         convertible, reason = False, "This LFM adapter requires tied embeddings"
     if (
         kind == "lfm2"
@@ -179,11 +198,12 @@ def compatibility(config: dict, size: int, *, already_quantized: bool = False) -
         )
     return {
         "model_type": kind,
-        "inference_supported": kind in INFERENCE,
+        # The engine refuses tied Qwen3.5-family checkpoints (native/src/qwen35.rs).
+        "inference_supported": kind in INFERENCE and not (kind in QWEN35 and tied),
         "conversion_supported": convertible,
         "reason": reason,
         "source_bytes": size,
-        "tied_head": bool(config.get("tie_word_embeddings", config.get("tie_embedding", False))),
+        "tied_head": tied,
     }
 
 

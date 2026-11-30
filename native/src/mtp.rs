@@ -86,7 +86,7 @@ pub fn target_layout(path: &Path) -> Result<(Layout, usize)> {
         ),
         "MTP requires a Qwen3.5/3.6/3.8 target"
     );
-    let text = &config["text_config"];
+    let text = crate::qwen35_config::text_config(&config)?;
     ensure!(
         text["mtp_use_dedicated_embeddings"].as_bool() != Some(true),
         "MTP requires shared target embeddings"
@@ -96,7 +96,7 @@ pub fn target_layout(path: &Path) -> Result<(Layout, usize)> {
             .as_u64()
             .context("missing target layer count")?,
     )?;
-    Ok((serde_json::from_value(text.clone())?, layers))
+    Ok((serde_json::from_value(text)?, layers))
 }
 
 #[cfg(kani)]
@@ -204,7 +204,12 @@ fn valid_draft_rows(rows: i32, vocab: i32, ids: Option<&[u32]>) -> bool {
 
 pub fn inspect(path: &Path) -> Result<(Checkpoint, Layout)> {
     let path = path.canonicalize().context("opening MTP head folder")?;
-    let config: Config = serde_json::from_reader(File::open(path.join("config.json"))?)?;
+    let mut config: serde_json::Value =
+        serde_json::from_reader(File::open(path.join("config.json"))?)?;
+    // Same key resolution as the target, so `MtpHead --target` compares like with like.
+    let text = crate::qwen35_config::text_config(&config)?;
+    config["text_config"] = text;
+    let config: Config = serde_json::from_value(config)?;
     ensure!(
         config.model_type == "qwen3_5_mtp"
             && config.quantization.bits == 4
@@ -2155,6 +2160,77 @@ mod tests {
     }
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, io::Write};
+
+    #[test]
+    fn current_qwen35_layout_is_read_like_the_previous_one() -> Result<()> {
+        // Qwen3.5-397B-A17B keeps `partial_rotary_factor` only in `rope_parameters`
+        // and `tie_word_embeddings` only at the top level.
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("config.json"),
+            include_str!("../tests/fixtures/qwen35-397b-a17b-config.json"),
+        )?;
+        let (layout, layers) = target_layout(directory.path())?;
+        assert_eq!(layers, 60);
+        assert_eq!(layout.partial_rotary_factor, 0.25);
+        assert_eq!(layout.rope_parameters.rope_theta, 10_000_000.);
+        assert_eq!((layout.hidden_size, layout.num_experts), (4096, 512));
+        assert_eq!(layout.managed_head(layers), None);
+        // A managed target written with the current layout still selects its head.
+        let previous = serde_json::json!({"model_type":"qwen3_5_moe","text_config":{
+            "hidden_size":2048,"num_hidden_layers":40,"num_attention_heads":16,
+            "num_key_value_heads":2,"head_dim":256,"vocab_size":248320,"num_experts":256,
+            "num_experts_per_tok":8,"moe_intermediate_size":512,
+            "shared_expert_intermediate_size":512,"rms_norm_eps":1e-6,
+            "partial_rotary_factor":0.25,"rope_parameters":{"rope_theta":10000000}}});
+        let mut current = previous.clone();
+        current["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_rotary_factor");
+        current["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(0.25);
+        current["tie_word_embeddings"] = json!(false);
+        let mut layouts = Vec::new();
+        for config in [&previous, &current] {
+            std::fs::write(
+                directory.path().join("config.json"),
+                serde_json::to_vec(config)?,
+            )?;
+            let (layout, layers) = target_layout(directory.path())?;
+            assert_eq!(layout.managed_head(layers), Some(ManagedHead::Qwen36Moe));
+            layouts.push(layout);
+        }
+        assert_eq!(layouts[0], layouts[1]);
+        current["text_config"]["rope_parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_rotary_factor");
+        std::fs::write(
+            directory.path().join("config.json"),
+            serde_json::to_vec(&current)?,
+        )?;
+        let error = target_layout(directory.path()).unwrap_err().to_string();
+        assert!(error.contains("partial_rotary_factor"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn head_with_current_layout_matches_its_previous_layout() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = fixture(directory.path(), false)?;
+        let (_, previous) = inspect(directory.path())?;
+        let text = config["text_config"].as_object_mut().unwrap();
+        let factor = text.remove("partial_rotary_factor").unwrap();
+        text["rope_parameters"]["partial_rotary_factor"] = factor;
+        std::fs::write(
+            directory.path().join("config.json"),
+            serde_json::to_vec(&config)?,
+        )?;
+        let (_, current) = inspect(directory.path())?;
+        assert_eq!(current, previous);
+        assert_eq!(current.partial_rotary_factor, 0.5);
+        Ok(())
+    }
 
     fn fixture(path: &Path, moe: bool) -> Result<Value> {
         let config = json!({"model_type":"qwen3_5_mtp", "quantization":{"bits":4,"group_size":64,"mode":"affine"},

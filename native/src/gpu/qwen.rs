@@ -780,11 +780,12 @@ impl<'a> Qwen35<'a> {
         ] = profile.effective(gpu.device_greedy_available(), true);
         let root: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(c.path.join("config.json"))?)?;
-        let config = &root["text_config"];
         ensure!(
             c.model_type == "qwen3_5_moe" && root["model_type"] == "qwen3_5_moe",
             "native Qwen requires qwen3_5_moe"
         );
+        let text = crate::qwen35_config::text_config(&root)?;
+        let config = &text;
         ensure!(
             crate::qwen35_config::attention_widths(16, 2, 256) == Some([8192, 512, 4096])
                 && crate::qwen35_config::gated_delta_widths(16, 32, 128, 128)

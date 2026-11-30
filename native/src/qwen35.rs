@@ -1286,7 +1286,6 @@ impl AttentionLayer {
 #[derive(Deserialize)]
 struct RootConfig {
     model_type: String,
-    text_config: Config,
 }
 
 #[derive(Deserialize)]
@@ -1313,9 +1312,11 @@ struct Config {
     vocab_size: i32,
     max_position_embeddings: i32,
     rms_norm_eps: f32,
+    /// Resolved by `qwen35_config::text_config` (top level, else `rope_parameters`).
     partial_rotary_factor: f32,
     rope_parameters: Rope,
     layer_types: Vec<String>,
+    /// Resolved by `qwen35_config::text_config` (`text_config`, else top level, else false).
     tie_word_embeddings: bool,
 }
 
@@ -1607,11 +1608,12 @@ impl Qwen35Moe {
             crate::array::set_default_cache_limit(512 << 20)?;
         }
         let path = &checkpoint.path;
-        let root: RootConfig = serde_json::from_reader(File::open(path.join("config.json"))?)?;
         let json: serde_json::Value =
             serde_json::from_reader(File::open(path.join("config.json"))?)?;
-        let mtp_layout: crate::mtp::Layout = serde_json::from_value(json["text_config"].clone())?;
-        let config = root.text_config;
+        let root = RootConfig::deserialize(&json)?;
+        let text = crate::qwen35_config::text_config(&json)?;
+        let mtp_layout = crate::mtp::Layout::deserialize(&text)?;
+        let config = Config::deserialize(text)?;
         ensure!(
             root.model_type == "qwen3_5" || root.model_type == "qwen3_5_moe",
             "expected qwen3_5 or qwen3_5_moe"
@@ -3868,6 +3870,85 @@ mod tests {
         let mut negative_experts = valid;
         negative_experts["text_config"]["num_experts"] = serde_json::json!(-1);
         assert!(load_error(&negative_experts)?.contains("unsupported Qwen3.5 configuration"));
+        Ok(())
+    }
+
+    #[test]
+    fn current_and_previous_config_layouts_are_validated_alike() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let checkpoint = empty_checkpoint(directory.path());
+        let load_error = |config: &serde_json::Value| -> Result<String> {
+            std::fs::write(
+                directory.path().join("config.json"),
+                serde_json::to_vec(config)?,
+            )?;
+            Ok(Qwen35Moe::from_checkpoint(&checkpoint)
+                .err()
+                .context("empty checkpoint unexpectedly loaded")?
+                .to_string())
+        };
+        // Qwen3.5-397B-A17B: `partial_rotary_factor` only in `rope_parameters`,
+        // `tie_word_embeddings` only at the top level.
+        let current: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/qwen35-397b-a17b-config.json"
+        ))?;
+        assert!(
+            current["text_config"]
+                .get("partial_rotary_factor")
+                .is_none()
+        );
+        assert!(current["text_config"].get("tie_word_embeddings").is_none());
+        assert!(load_error(&current)?.contains("missing tensor"));
+        let mut previous = current.clone();
+        previous["text_config"]["partial_rotary_factor"] = serde_json::json!(0.25);
+        previous["text_config"]["tie_word_embeddings"] = serde_json::json!(false);
+        previous
+            .as_object_mut()
+            .unwrap()
+            .remove("tie_word_embeddings");
+        assert!(load_error(&previous)?.contains("missing tensor"));
+        let mut untied = current.clone();
+        untied
+            .as_object_mut()
+            .unwrap()
+            .remove("tie_word_embeddings");
+        assert!(load_error(&untied)?.contains("missing tensor"));
+        let mut text_wins = current.clone();
+        text_wins["tie_word_embeddings"] = serde_json::json!(true);
+        text_wins["text_config"]["tie_word_embeddings"] = serde_json::json!(false);
+        assert!(load_error(&text_wins)?.contains("missing tensor"));
+        // Tied checkpoints stay refused, wherever the flag is.
+        for (pointer, value) in [
+            ("/tie_word_embeddings", serde_json::json!(true)),
+            ("/text_config/tie_word_embeddings", serde_json::json!(true)),
+        ] {
+            let mut tied = current.clone();
+            match tied.pointer_mut(pointer) {
+                Some(slot) => *slot = value,
+                None => tied["text_config"]["tie_word_embeddings"] = value,
+            }
+            let error = load_error(&tied)?;
+            assert!(
+                error.contains("unsupported Qwen3.5 configuration"),
+                "{pointer}: {error}"
+            );
+        }
+        // The factor from `rope_parameters` is range-checked like a top-level one.
+        let mut narrow = current.clone();
+        narrow["text_config"]["rope_parameters"]["partial_rotary_factor"] =
+            serde_json::json!(0.012);
+        assert!(load_error(&narrow)?.contains("attention dimensions"));
+        let mut missing = current;
+        missing["text_config"]["rope_parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_rotary_factor");
+        let error = load_error(&missing)?;
+        assert!(
+            error.contains("missing field `partial_rotary_factor`")
+                && error.contains("rope_parameters"),
+            "{error}"
+        );
         Ok(())
     }
 

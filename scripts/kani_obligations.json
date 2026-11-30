@@ -499,6 +499,7 @@
     "hub::install_transaction::verification::completion_requires_all_three_identities",
     "lfm3::lfm3_reconstruction_grid_and_trellis_bounds_are_checked",
     "lfm3::lfm3_grouped_prefill_keeps_all_groups_tiles_and_padding_in_bounds",
-    "lfm3::lfm3_prefill_defaults_require_qualified_hardware_and_exact_overrides"
+    "lfm3::lfm3_prefill_defaults_require_qualified_hardware_and_exact_overrides",
+    "qwen35_config::qwen_text_keys_prefer_text_config_and_never_invent_a_factor_or_a_tie"
   ]
 }

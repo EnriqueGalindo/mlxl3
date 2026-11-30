@@ -366,6 +366,7 @@ def test_required_obligations_preserve_baseline_and_complete_partitions():
         "flash_draft_budget::request_budget_reset_discards_all_observations",
         "flash_support::native_prepare_grid_contains_complete_hadamard_groups",
         "flash_support::stale_prefetch_completion_preserves_new_reservation",
+        "qwen35_config::qwen_text_keys_prefer_text_config_and_never_invent_a_factor_or_a_tie",
     }
     assert len(frozen) == 322
     assert frozen - retired <= required

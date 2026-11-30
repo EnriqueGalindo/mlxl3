@@ -150,6 +150,46 @@ def test_inference_and_conversion_are_separate(source):
     assert not result["inference_supported"] and not result["conversion_supported"]
 
 
+QWEN35_397B_CONFIG = ROOT / "native/tests/fixtures/qwen35-397b-a17b-config.json"
+
+
+@pytest.mark.parametrize(
+    "text,top,tied",
+    [
+        (None, None, False),
+        (None, False, False),
+        (None, True, True),
+        (False, None, False),
+        (False, True, False),
+        (True, None, True),
+        (True, False, True),
+    ],
+)
+def test_qwen35_tie_is_read_like_the_engine(text, top, tied):
+    config = json.loads(QWEN35_397B_CONFIG.read_text())
+    config.pop("tie_word_embeddings")
+    assert "tie_word_embeddings" not in config["text_config"]
+    if text is not None:
+        config["text_config"]["tie_word_embeddings"] = text
+    if top is not None:
+        config["tie_word_embeddings"] = top
+    result = studio.compatibility(config, 1)
+    assert result["tied_head"] is tied
+    assert result["inference_supported"] is not tied
+
+
+def test_current_qwen35_layout_is_supported_and_untied():
+    result = studio.compatibility(json.loads(QWEN35_397B_CONFIG.read_text()), 1)
+    assert result["inference_supported"] and not result["tied_head"]
+
+
+def test_other_families_keep_the_top_level_tie():
+    config = {"model_type": "lfm2", "text_config": {"tie_word_embeddings": False}}
+    assert studio.compatibility(dict(config, tie_word_embeddings=True), 1)["tied_head"]
+    assert studio.compatibility(dict(config, tie_embedding=True), 1)["tied_head"]
+    assert not studio.compatibility(config, 1)["tied_head"]
+
+
 def test_rejects_partial_mixed_linked_and_quantized_weights(source):
     index = source / "model.safetensors.index.json"
     index.write_text('{"weight_map":{"x":"../secret.safetensors"}}')

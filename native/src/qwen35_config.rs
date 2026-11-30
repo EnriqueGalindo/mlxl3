@@ -506,6 +506,12 @@ fn native_qwen_stage_jobs_have_disjoint_in_bounds_slices() {
 }
 
 /// Q/gate, K/V and output projection widths, in the backend's signed shape domain.
+#[cfg(any(
+    feature = "mlx",
+    all(target_os = "macos", feature = "direct-metal"),
+    test,
+    kani
+))]
 pub(crate) fn attention_widths(heads: i32, kv_heads: i32, head_dim: i32) -> Option<[i32; 3]> {
     if heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || head_dim <= 0 {
         return None;
@@ -519,6 +525,12 @@ pub(crate) fn attention_widths(heads: i32, kv_heads: i32, head_dim: i32) -> Opti
 }
 
 /// Key, value and concatenated convolution widths, preserving the supported GDN geometry.
+#[cfg(any(
+    feature = "mlx",
+    all(target_os = "macos", feature = "direct-metal"),
+    test,
+    kani
+))]
 pub(crate) fn gated_delta_widths(
     key_heads: i32,
     value_heads: i32,
@@ -539,9 +551,267 @@ pub(crate) fn gated_delta_widths(
     Some([keys, values, keys.checked_mul(2)?.checked_add(values)?])
 }
 
+/// RoPE fraction of a Qwen3.5-family text config: the value at the top of
+/// `text_config` wins, else the one in `rope_parameters`. The family has no
+/// default, so `None` (neither present) must be rejected by the caller.
+pub(crate) fn rotary_factor(text: Option<f64>, rope: Option<f64>) -> Option<f64> {
+    text.or(rope)
+}
+
+/// Tied input/output embeddings: the `text_config` value wins, else the value
+/// at the top of `config.json`, else `false` (the transformers default for
+/// Qwen3.5-family models).
+pub(crate) fn tied_embeddings(text: Option<bool>, root: Option<bool>) -> bool {
+    text.or(root).unwrap_or(false)
+}
+
+/// `text_config` of a Qwen3.5-family `config.json`, with `partial_rotary_factor`
+/// and `tie_word_embeddings` resolved at its top for every loader.
+///
+/// Older checkpoints keep both keys at the top of `text_config`. Newer ones
+/// (for example Qwen3.5-122B-A10B and Qwen3.5-397B-A17B) keep
+/// `partial_rotary_factor` only in `rope_parameters` and `tie_word_embeddings`
+/// only at the top of `config.json`. A `null` value counts as absent; a value of
+/// the wrong type is an error rather than a fallback.
+pub(crate) fn text_config(root: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    use anyhow::Context;
+    use serde_json::Value;
+    fn number(value: Option<&Value>, name: &str) -> anyhow::Result<Option<f64>> {
+        match value {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .map(Some)
+                .with_context(|| format!("Qwen3.5 {name} must be a number")),
+        }
+    }
+    fn flag(value: Option<&Value>, name: &str) -> anyhow::Result<Option<bool>> {
+        match value {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_bool()
+                .map(Some)
+                .with_context(|| format!("Qwen3.5 {name} must be a boolean")),
+        }
+    }
+    let mut text = root
+        .get("text_config")
+        .cloned()
+        .context("Qwen3.5 config is missing field `text_config`")?;
+    let fields = text
+        .as_object_mut()
+        .context("Qwen3.5 text_config must be an object")?;
+    let factor = rotary_factor(
+        number(
+            fields.get("partial_rotary_factor"),
+            "text_config.partial_rotary_factor",
+        )?,
+        number(
+            fields
+                .get("rope_parameters")
+                .and_then(|rope| rope.get("partial_rotary_factor")),
+            "text_config.rope_parameters.partial_rotary_factor",
+        )?,
+    )
+    .context(
+        "Qwen3.5 text_config is missing field `partial_rotary_factor` \
+         (looked at the top of text_config and in rope_parameters)",
+    )?;
+    let tied = tied_embeddings(
+        flag(
+            fields.get("tie_word_embeddings"),
+            "text_config.tie_word_embeddings",
+        )?,
+        flag(root.get("tie_word_embeddings"), "tie_word_embeddings")?,
+    );
+    fields.insert("partial_rotary_factor".into(), factor.into());
+    fields.insert("tie_word_embeddings".into(), tied.into());
+    Ok(text)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn qwen_text_keys_prefer_text_config_and_never_invent_a_factor_or_a_tie() {
+    let text: Option<f64> = kani::any();
+    let rope: Option<f64> = kani::any();
+    let factor = rotary_factor(text, rope);
+    match text {
+        Some(own) => assert_eq!(factor.map(f64::to_bits), Some(own.to_bits())),
+        None => assert_eq!(factor.map(f64::to_bits), rope.map(f64::to_bits)),
+    }
+    assert_eq!(factor.is_none(), text.is_none() && rope.is_none());
+    kani::cover!(text.is_some() && rope.is_some());
+    kani::cover!(text.is_none() && factor.is_some());
+    kani::cover!(factor.is_none());
+
+    let own: Option<bool> = kani::any();
+    let top: Option<bool> = kani::any();
+    let tied = tied_embeddings(own, top);
+    assert_eq!(
+        tied,
+        own == Some(true) || (own.is_none() && top == Some(true))
+    );
+    // A tie is only reported when some config layer states it.
+    assert!(!tied || own == Some(true) || top == Some(true));
+    kani::cover!(tied && own.is_none());
+    kani::cover!(!tied && own.is_none() && top.is_none());
+    kani::cover!(!tied && top == Some(true));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `config.json` of MikeRoz/Qwen3.5-397B-A17B-exl3 (2.00bpw_H6), without
+    /// `vision_config`: `partial_rotary_factor` only in `rope_parameters`, and
+    /// `tie_word_embeddings` only at the top level.
+    const QWEN35_397B_CONFIG: &str = include_str!("../tests/fixtures/qwen35-397b-a17b-config.json");
+
+    fn old_layout() -> serde_json::Value {
+        serde_json::json!({"model_type": "qwen3_5_moe", "text_config": {
+            "hidden_size": 2048, "partial_rotary_factor": 0.25,
+            "rope_parameters": {"rope_theta": 10000000},
+            "tie_word_embeddings": false
+        }})
+    }
+
+    #[test]
+    fn current_397b_layout_resolves_factor_from_rope_and_tie_from_top_level() -> anyhow::Result<()>
+    {
+        let root: serde_json::Value = serde_json::from_str(QWEN35_397B_CONFIG)?;
+        // The fixture really has the newer layout; otherwise this test proves nothing.
+        assert!(root["text_config"].get("partial_rotary_factor").is_none());
+        assert!(root["text_config"].get("tie_word_embeddings").is_none());
+        assert_eq!(root["tie_word_embeddings"], false);
+        let text = text_config(&root)?;
+        assert_eq!(text["partial_rotary_factor"].as_f64(), Some(0.25));
+        assert_eq!(text["tie_word_embeddings"], false);
+        // Every other key is preserved unchanged.
+        let mut expected = root["text_config"].clone();
+        expected["partial_rotary_factor"] = 0.25.into();
+        expected["tie_word_embeddings"] = false.into();
+        assert_eq!(text, expected);
+        assert_eq!(text["num_hidden_layers"], 60);
+        assert_eq!(text["layer_types"].as_array().map(Vec::len), Some(60));
+        Ok(())
+    }
+
+    #[test]
+    fn previous_layout_is_unchanged() -> anyhow::Result<()> {
+        let root = old_layout();
+        assert_eq!(text_config(&root)?, root["text_config"]);
+        let mut tied = root.clone();
+        tied["text_config"]["tie_word_embeddings"] = true.into();
+        assert_eq!(text_config(&tied)?["tie_word_embeddings"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn text_config_keys_take_precedence_and_missing_tie_means_untied() -> anyhow::Result<()> {
+        let mut root = old_layout();
+        root["text_config"]["rope_parameters"]["partial_rotary_factor"] = 0.5.into();
+        assert_eq!(
+            text_config(&root)?["partial_rotary_factor"].as_f64(),
+            Some(0.25)
+        );
+        root["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_rotary_factor");
+        assert_eq!(
+            text_config(&root)?["partial_rotary_factor"].as_f64(),
+            Some(0.5)
+        );
+        root["text_config"]["partial_rotary_factor"] = serde_json::Value::Null;
+        assert_eq!(
+            text_config(&root)?["partial_rotary_factor"].as_f64(),
+            Some(0.5)
+        );
+        root["text_config"]["rope_parameters"]["partial_rotary_factor"] = 1.into();
+        assert_eq!(
+            text_config(&root)?["partial_rotary_factor"].as_f64(),
+            Some(1.0)
+        );
+        for (own, top, tied) in [
+            (None, None, false),
+            (None, Some(false), false),
+            (None, Some(true), true),
+            (Some(false), None, false),
+            (Some(false), Some(true), false),
+            (Some(true), None, true),
+            (Some(true), Some(false), true),
+        ] {
+            assert_eq!(tied_embeddings(own, top), tied, "{own:?} {top:?}");
+            let mut root = old_layout();
+            let text = root["text_config"].as_object_mut().unwrap();
+            text.remove("tie_word_embeddings");
+            if let Some(own) = own {
+                text.insert("tie_word_embeddings".into(), own.into());
+            }
+            if let Some(top) = top {
+                root["tie_word_embeddings"] = top.into();
+            }
+            assert_eq!(
+                text_config(&root)?["tie_word_embeddings"],
+                tied,
+                "{own:?} {top:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_mistyped_keys_are_rejected_with_their_location() {
+        let mut missing = old_layout();
+        missing["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_rotary_factor");
+        let error = text_config(&missing).unwrap_err().to_string();
+        assert!(
+            error.contains("missing field `partial_rotary_factor`")
+                && error.contains("rope_parameters"),
+            "{error}"
+        );
+        for (pointer, value, expected) in [
+            (
+                "/text_config/partial_rotary_factor",
+                serde_json::json!("0.25"),
+                "text_config.partial_rotary_factor must be a number",
+            ),
+            (
+                "/text_config/tie_word_embeddings",
+                serde_json::json!(0),
+                "text_config.tie_word_embeddings must be a boolean",
+            ),
+        ] {
+            let mut root = old_layout();
+            *root.pointer_mut(pointer).unwrap() = value;
+            let error = text_config(&root).unwrap_err().to_string();
+            assert!(error.contains(expected), "{pointer}: {error}");
+        }
+        let mut root = old_layout();
+        root["text_config"]["rope_parameters"]["partial_rotary_factor"] = "x".into();
+        assert!(text_config(&root).is_err());
+        let mut root = old_layout();
+        root["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tie_word_embeddings");
+        root["tie_word_embeddings"] = "false".into();
+        let error = text_config(&root).unwrap_err().to_string();
+        assert!(
+            error.contains("Qwen3.5 tie_word_embeddings must be a boolean"),
+            "{error}"
+        );
+        for root in [
+            serde_json::json!({}),
+            serde_json::json!({"text_config": []}),
+            serde_json::json!({"text_config": null}),
+        ] {
+            assert!(text_config(&root).is_err(), "{root}");
+        }
+    }
 
     #[test]
     fn attention_geometry_rejects_invalid_or_overflowing_projection_widths() {
